@@ -1,6 +1,7 @@
 import { integer, MapFault, MAX_FILE } from './format/binary.js';
 import { decodeChart, encodeChart, MAX_TIME } from './format/trails.js';
 import { decodeWorks, encodeWorks } from './format/works.js';
+import { decodePermits, encodePermits } from './format/permits.js';
 import { bounded, fromJson, replace } from './desk/files.js';
 import { assemble, compareReviews, corridor, explainTrail, gateOverview, inspectMinutes, inspectWalk } from './desk/review.js';
 import { networkIslands, worksSummary } from './desk/survey.js';
@@ -8,12 +9,17 @@ import { mapTile, nearby, junction } from './desk/atlas.js';
 import { accessPairs, itinerary } from './network/inspection.js';
 import { editionReview } from './desk/edition.js';
 import { compareProfiles, graphHealth } from './network/corridor.js';
-import { closureNotice, markWalk, validateSlip } from './desk/evidence.js';
+import { closureNotice, markInspection, validateSlip } from './desk/evidence.js';
+import { handoverCli, loadPassContext, passageReport, recordUsage } from './desk/permits.js';
 
 const jsonLimit=2_000_000;
 const commands=[
   'pack-chart JSON CHART','pack-works JSON WORKS','chart CHART','works WORKS',
+  'pack-permits JSON PERMITS','permits PERMITS',
   'route CHART PROFILE MINUTE FROM TO [WORKS...]',
+  'pass CHART PROFILE MINUTE FROM TO [WORKS|PERMITS...]',
+  'handover RECORD-JSON PERMITS...',
+  'use PERMITS PERMIT INSPECTOR MINUTE [SLIP] [OUT]',
   'trail CHART PROFILE MINUTE ID [WORKS...]','junction CHART PROFILE MINUTE ID [WORKS...]',
   'overview CHART PROFILE MINUTE [WORKS...]','islands CHART PROFILE MINUTE [WORKS...]',
   'works-summary CHART PROFILE MINUTE [WORKS...]',
@@ -24,14 +30,18 @@ const commands=[
   'rests CHART PROFILE MINUTE MAX-METRES [WORKS...]',
   'walk CHART PROFILE MINUTE ROUTE-JSON [WORKS...]',
   'itinerary CHART PROFILE MINUTE STOPS-JSON MAX-METRES [WORKS...]',
-  'mark CHART PROFILE MINUTE ROUTE-JSON SLIP [WORKS...]',
-  'check CHART PROFILE MINUTE SLIP [WORKS...]',
+  'mark CHART PROFILE MINUTE ROUTE-JSON SLIP [WORKS|PERMITS...]',
+  'check CHART PROFILE MINUTE SLIP [WORKS|PERMITS...]',
   'notice CHART PROFILE MINUTE TRAILS-JSON [WORKS...]',
   'health CHART PROFILE MINUTE [WORKS...]',
   'editions OLD-CHART NEW-CHART PROFILE MINUTE',
   'profiles CHART MINUTE FROM TO PROFILE...',
   'write-review CHART PROFILE MINUTE FROM TO REPORT [WORKS...]',
 ];
+
+const passModes=new Set(['pass','passage','permit-route','permitroute','crossing','cross','gate-pass','bridge-pass']);
+const handoverModes=new Set(['handover','reconcile','shift-handover','ledger-check']);
+const useModes=new Set(['use','record-use','consume','redeem']);
 
 function emit(payload:unknown):void {
   console.log(JSON.stringify(payload,null,2));
@@ -82,16 +92,58 @@ async function walkInput(path:string) {
 }
 
 async function files(mode:string,args:string[]):Promise<boolean> {
-  if ((mode==='pack-chart'||mode==='pack-works') && args.length===2) {
+  if ((mode==='pack-chart'||mode==='pack-works'||mode==='pack-permits') && args.length===2) {
     const content=await fromJson(args[0],jsonLimit);
-    const bytes=mode==='pack-chart'?encodeChart(content):encodeWorks(content);
+    const bytes=mode==='pack-chart'?encodeChart(content):mode==='pack-works'?encodeWorks(content):encodePermits(content);
     await replace(args[1],bytes);
     emit({path:args[1],bytes:bytes.length});
     return true;
   }
-  if ((mode==='chart'||mode==='works') && args.length===1) {
+  if ((mode==='chart'||mode==='works'||mode==='permits') && args.length===1) {
     const bytes=await bounded(args[0],MAX_FILE);
-    emit(mode==='chart'?decodeChart(bytes):decodeWorks(bytes));
+    emit(mode==='chart'?decodeChart(bytes):mode==='works'?decodeWorks(bytes):decodePermits(bytes));
+    return true;
+  }
+  return false;
+}
+
+async function permitCommands(mode:string,args:string[]):Promise<boolean> {
+  if (passModes.has(mode)) {
+    if (args.length<5) {
+      return false;
+    }
+    const [chart,profile,at,from,to,...evidence]=args;
+    const context=await loadPassContext(chart,profile,minute(at),evidence);
+    emit(passageReport(context.review,context.ledger,from,to));
+    return true;
+  }
+  if (handoverModes.has(mode)) {
+    if (args.length<2) {
+      return false;
+    }
+    const report=await handoverCli(args);
+    emit(report);
+    if (!report.matched) {
+      process.exitCode=2;
+    }
+    return true;
+  }
+  if (useModes.has(mode)) {
+    if (args.length<4) {
+      return false;
+    }
+    const [book,permit,inspector,at,...rest]=args;
+    const when=minute(at);
+    let slip='';
+    let out:string|undefined;
+    if (rest.length===1) {
+      out=rest[0];
+    } else if (rest.length>=2) {
+      slip=rest[0]==='-' ? '' : rest[0];
+      out=rest[1];
+    }
+    const receipt=await recordUsage(book,permit,inspector,when,slip,'',out);
+    emit(receipt);
     return true;
   }
   return false;
@@ -179,16 +231,16 @@ async function delivery(mode:string,args:string[]):Promise<boolean> {
     return true;
   }
   if (mode==='mark' && more.length>=2) {
-    const point=await review(chart,profile,at,more.slice(2));
     const walk=await walkInput(more[0]);
-    const slip=markWalk(point,walk.origin,walk.trails);
+    const context=await loadPassContext(chart,profile,minute(at),more.slice(2));
+    const slip=markInspection(context.review,walk.origin,walk.trails,context.ledger);
     await replace(more[1],JSON.stringify(slip,null,2)+'\n');
-    emit({source:slip.source,path:more[1],checksum:slip.checksum});
+    emit({source:slip.source,path:more[1],checksum:slip.checksum,permits:slip.passes.length});
     return true;
   }
   if (mode==='check' && more.length>=1) {
-    const point=await review(chart,profile,at,more.slice(1));
-    const outcome=validateSlip(point,await fromJson(more[0],32_768));
+    const context=await loadPassContext(chart,profile,minute(at),more.slice(1));
+    const outcome=validateSlip(context.review,await fromJson(more[0],32_768),context.ledger);
     emit(outcome);
     if (!outcome.ok) process.exitCode=2;
     return true;
@@ -226,8 +278,8 @@ async function main([mode,...args]:string[]) {
     emit({usage:'npm start -- COMMAND',commands});
     return;
   }
-  if (await files(mode,args) || await lookups(mode,args) || await verification(mode,args) ||
-      await delivery(mode,args) || await comparison(mode,args)) {
+  if (await files(mode,args) || await permitCommands(mode,args) || await lookups(mode,args) ||
+      await verification(mode,args) || await delivery(mode,args) || await comparison(mode,args)) {
     return;
   }
   throw new MapFault('contract','unknown command or incorrect argument count');

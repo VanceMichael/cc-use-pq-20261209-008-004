@@ -2,7 +2,7 @@ import { identifier, integer, MapFault } from '../format/binary.js';
 import type { FrozenChart, Trail } from '../format/trails.js';
 import { assess, type Exclusion, type State, type Profile } from './plan.js';
 
-interface Hop {
+export interface Hop {
   from:string;
   to:string;
   trail:Trail;
@@ -58,6 +58,10 @@ export function routeMap(chart:FrozenChart,states:Map<string,State>,profile:Prof
   return {chart,profile,adjacency,considered};
 }
 
+export function trailPrice(edge:Trail):number {
+  return price(edge);
+}
+
 function precedes(a:Candidate,b:Candidate):boolean {
   return a.score<b.score || a.score===b.score && a.pathKey<b.pathKey;
 }
@@ -110,8 +114,11 @@ function requireVertex(net:RouteMap,id:string):string {
   return value;
 }
 
-function traverse(net:RouteMap,from:string,destination?:string,exclude='') {
+function traverse(net:RouteMap,from:string,destination?:string,exclude:string|ReadonlySet<string>='') {
   requireVertex(net,from);
+  const blocked=typeof exclude==='string'
+    ? new Set(exclude ? [exclude] : [])
+    : new Set(exclude);
   const agenda=new Agenda();
   const origin={ end:from,score:0,pathKey:'' };
   agenda.push(origin);
@@ -127,7 +134,7 @@ function traverse(net:RouteMap,from:string,destination?:string,exclude='') {
       break;
     }
     for (const step of net.adjacency.get(next.end)!) {
-      if (step.trail.id===exclude || settled.has(step.to)) {
+      if (blocked.has(step.trail.id) || settled.has(step.to)) {
         continue;
       }
       const visited={end:step.to,score:next.score+step.cost,pathKey:next.pathKey+'/'+step.trail.id};
@@ -142,12 +149,7 @@ function traverse(net:RouteMap,from:string,destination?:string,exclude='') {
   return {settled,arrivals};
 }
 
-export function shortest(net:RouteMap,from:string,to:string,exclude=''):Route|null {
-  requireVertex(net,to);
-  const {settled,arrivals}=traverse(net,from,to,exclude);
-  if (!settled.has(to)) {
-    return null;
-  }
+function reconstruct(net:RouteMap,from:string,to:string,arrivals:Map<string,Hop>):Route {
   const steps:Route['steps']=[];
   let cursor=to;
   let distance=0;
@@ -160,6 +162,24 @@ export function shortest(net:RouteMap,from:string,to:string,exclude=''):Route|nu
     cost+=step.cost;
   }
   return {from,to,cost,distance,steps:steps.reverse()};
+}
+
+export function shortest(net:RouteMap,from:string,to:string,exclude=''):Route|null {
+  requireVertex(net,to);
+  const {settled,arrivals}=traverse(net,from,to,exclude);
+  if (!settled.has(to)) {
+    return null;
+  }
+  return reconstruct(net,from,to,arrivals);
+}
+
+export function shortestExcluding(net:RouteMap,from:string,to:string,excluded:readonly string[]):Route|null {
+  requireVertex(net,to);
+  const {settled,arrivals}=traverse(net,from,to,new Set(excluded));
+  if (!settled.has(to)) {
+    return null;
+  }
+  return reconstruct(net,from,to,arrivals);
 }
 
 export function reachable(net:RouteMap,origin:string) {

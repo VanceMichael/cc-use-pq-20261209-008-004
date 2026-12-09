@@ -7,10 +7,10 @@ import { reachable, routeMap, shortest, substitutes, type RouteMap } from '../ne
 export function assemble(chart:Buffer, works:Buffer[], profile:unknown, minute:number) {
   const frozen=decodeChart(chart);
   const overlays=works.map(decodeWorks);
-  return assembleSources(frozen,overlays,profile,minute);
+  return assembleFrozen(frozen,overlays,profile,minute);
 }
 
-function assembleSources(chart:FrozenChart,works:FrozenWorks[],profile:unknown,minute:number) {
+export function assembleFrozen(chart:FrozenChart,works:FrozenWorks[],profile:unknown,minute:number) {
   const policy=parseProfile(profile);
   const net=routeMap(chart,restrictions(chart,works,minute),policy);
   const workSources=[...new Set(works.map(source=>source.fingerprint))].sort();
@@ -91,7 +91,7 @@ export function inspectMinutes(
   }
   const ticks=[...times].sort((a,b)=>a-b);
   return ticks.slice(0,-1).map((when,index)=>{
-    const review=assembleSources(chart,works,profile,when);
+    const review=assembleFrozen(chart,works,profile,when);
     const route=shortest(review.net,from,to);
     return {start:when,end:ticks[index+1],source:review.stamp,route,
       frontier:route ? [] : reachable(review.net,from).frontier};
